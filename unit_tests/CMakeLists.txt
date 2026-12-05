@@ -1,5 +1,6 @@
 # Copyright (C) 2020-2026 Cisco Systems, Inc. and/or its affiliates. All rights reserved.
 
+# Modified by Mengoh Labs on 2026-12-05: universal Mach-O regression target.
 #
 # Decrypt test files
 #
@@ -361,6 +362,17 @@ list(APPEND ENVIRONMENT "CONFIGURATION=$<CONFIG>")
 # Run a specific test like this:
 #                     `ctest -V -R libclamav_valgrind_test`
 #
+
+# This focused parser harness uses a POSIX C compiler/shared library. With
+# clamscan built, it also proves recursive detection through normal dispatch.
+if(UNIX)
+    add_test(NAME macho_universal
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/macho_universal_test.py)
+    set_property(TEST macho_universal PROPERTY ENVIRONMENT ${ENVIRONMENT} "CC=${CMAKE_C_COMPILER}")
+    if(ENABLE_APP)
+        set_property(TEST macho_universal APPEND PROPERTY ENVIRONMENT "CLAMSCAN=$<TARGET_FILE:clamscan>")
+    endif()
+endif()
 
 add_test(NAME libclamav COMMAND ${PythonTest_COMMAND};libclamav_test.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

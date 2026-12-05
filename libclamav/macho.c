@@ -2,6 +2,8 @@
  *  Copyright (C) 2013-2026 Cisco Systems, Inc. and/or its affiliates. All rights reserved.
  *  Copyright (C) 2009-2013 Sourcefire, Inc.
  *
+ *  Modified by Mengoh Labs on 2026-12-05: bounded FAT64 universal parsing.
+ *
  *  Authors: Tomasz Kojm <tkojm@clamav.net>
  *
  *  This program is free software; you can redistribute it and/or modify
@@ -171,6 +173,17 @@ struct macho_fat_arch {
     uint32_t offset;
     uint32_t size;
     uint32_t align;
+};
+
+/* FAT_MAGIC_64 uses the fat_arch_64 disk layout documented by Apple's
+ * <mach-o/fat.h>: 64-bit offsets/sizes and a trailing reserved word. */
+struct macho_fat_arch64 {
+    uint32_t cputype;
+    uint32_t cpusubtype;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t align;
+    uint32_t reserved;
 };
 
 #define RETURN_BROKEN                                                                         \
@@ -579,11 +592,12 @@ cl_error_t cli_machoheader(cli_ctx *ctx, struct cli_exe_info *fileinfo)
 cl_error_t cli_scanmacho_unibin(cli_ctx *ctx)
 {
     struct macho_fat_header fat_header;
-    struct macho_fat_arch fat_arch;
     unsigned int conv, i;
+    bool fat64;
     cl_error_t ret = CL_SUCCESS;
     fmap_t *map    = ctx->fmap;
-    ssize_t at;
+    size_t at, arch_size, table_end;
+    uint64_t offset, size;
 
     if (fmap_readn(map, &fat_header, 0, sizeof(fat_header)) != sizeof(fat_header)) {
         cli_dbgmsg("cli_scanmacho_unibin: Can't read fat_header\n");
@@ -591,45 +605,82 @@ cl_error_t cli_scanmacho_unibin(cli_ctx *ctx)
     }
     at = sizeof(fat_header);
 
-    if (fat_header.magic == 0xcafebabe) {
-        conv = 0;
-    } else if (fat_header.magic == 0xbebafeca) {
-        conv = 1;
-    } else {
-        cli_dbgmsg("cli_scanmacho_unibin: Incorrect magic\n");
-        return CL_EFORMAT;
+    switch (fat_header.magic) {
+        case 0xcafebabe:
+        case 0xcafebabf:
+            conv = 0;
+            break;
+        case 0xbebafeca:
+        case 0xbfbafeca:
+            conv = 1;
+            break;
+        default:
+            cli_dbgmsg("cli_scanmacho_unibin: Incorrect magic\n");
+            return CL_EFORMAT;
     }
+    fat64 = fat_header.magic == 0xcafebabf || fat_header.magic == 0xbfbafeca;
 
     fat_header.nfats = EC32(fat_header.nfats, conv);
-    if ((fat_header.nfats & 0xffff) >= 39) /* Java Bytecode */
+    if (!fat64 && (fat_header.nfats & 0xffff) >= 39) /* Java Bytecode */
         return CL_CLEAN;
 
-    if (fat_header.nfats > 32) {
+    if (fat_header.nfats > 32 || (fat64 && !fat_header.nfats)) {
         cli_dbgmsg("cli_scanmacho_unibin: Invalid number of architectures\n");
         return CL_EFORMAT;
     }
+    arch_size = fat64 ? sizeof(struct macho_fat_arch64) : sizeof(struct macho_fat_arch);
+    /* Bound the complete architecture table before computing its end. Every
+     * slice must start after the whole table, not just its own record. */
+    if (map->len < at || fat_header.nfats > (map->len - at) / arch_size) {
+        cli_dbgmsg("cli_scanmacho_unibin: Truncated architecture table\n");
+        RETURN_BROKEN;
+    }
+    table_end = at + fat_header.nfats * arch_size;
+
     cli_dbgmsg("UNIBIN: Number of architectures: %u\n", (unsigned int)fat_header.nfats);
     for (i = 0; i < fat_header.nfats; i++) {
-        if (fmap_readn(map, &fat_arch, at, sizeof(fat_arch)) != sizeof(fat_arch)) {
-            cli_dbgmsg("cli_scanmacho_unibin: Can't read fat_arch\n");
-            RETURN_BROKEN;
+        if (fat64) {
+            struct macho_fat_arch64 arch;
+            uint32_t align;
+
+            if (fmap_readn(map, &arch, at, sizeof(arch)) != sizeof(arch)) {
+                cli_dbgmsg("cli_scanmacho_unibin: Can't read fat_arch_64\n");
+                RETURN_BROKEN;
+            }
+            offset = EC64(arch.offset, conv);
+            size   = EC64(arch.size, conv);
+            align  = EC32(arch.align, conv);
+            /* Check before shifting; a reserved word must not carry data. */
+            if (align > 63 || EC32(arch.reserved, conv) != 0 ||
+                (offset & ((UINT64_C(1) << align) - 1)) != 0) {
+                cli_dbgmsg("cli_scanmacho_unibin: Invalid FAT64 alignment or reserved word\n");
+                RETURN_BROKEN;
+            }
+        } else {
+            struct macho_fat_arch arch;
+
+            if (fmap_readn(map, &arch, at, sizeof(arch)) != sizeof(arch)) {
+                cli_dbgmsg("cli_scanmacho_unibin: Can't read fat_arch\n");
+                RETURN_BROKEN;
+            }
+            offset = EC32(arch.offset, conv);
+            size   = EC32(arch.size, conv);
         }
-        at += sizeof(fat_arch);
-        fat_arch.offset = EC32(fat_arch.offset, conv);
-        fat_arch.size   = EC32(fat_arch.size, conv);
+        at += arch_size;
         cli_dbgmsg("UNIBIN: Binary %u of %u\n", i + 1, fat_header.nfats);
-        cli_dbgmsg("UNIBIN: File offset: %u\n", fat_arch.offset);
-        cli_dbgmsg("UNIBIN: File size: %u\n", fat_arch.size);
+        cli_dbgmsg("UNIBIN: File offset: " STDu64 "\n", offset);
+        cli_dbgmsg("UNIBIN: File size: " STDu64 "\n", size);
 
-        /* The offset must be greater than the location of the header or we risk
-           re-scanning the same data over and over again. The scan recursion max
-           will save us, but it will still cause other problems and waste CPU. */
-        if (fat_arch.offset < at) {
-            cli_dbgmsg("Invalid fat offset: %d\n", fat_arch.offset);
+        /* Subtraction avoids offset+size overflow. The nested fmap interface
+         * uses size_t, so validate representability before either conversion.
+         * Empty slices would make length=0 mean 'to end of map' downstream. */
+        if (offset < table_end || offset > SIZE_MAX || size > SIZE_MAX ||
+            offset > map->len || size == 0 || size > map->len - (size_t)offset) {
+            cli_dbgmsg("cli_scanmacho_unibin: Invalid slice range\n");
             RETURN_BROKEN;
         }
 
-        ret = cli_magic_scan_nested_fmap_type(map, fat_arch.offset, fat_arch.size, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+        ret = cli_magic_scan_nested_fmap_type(map, (size_t)offset, (size_t)size, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
         if (ret != CL_SUCCESS) {
             break;
         }
