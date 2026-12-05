@@ -2,6 +2,8 @@
  *  Copyright (C) 2013-2026 Cisco Systems, Inc. and/or its affiliates. All rights reserved.
  *  Copyright (C) 2007-2013 Sourcefire, Inc.
  *
+ *  Modified by Mengoh Labs on 2026-12-05: database-independent FAT64 typing.
+ *
  *  Authors: Tomasz Kojm
  *
  *  This program is free software; you can redistribute it and/or modify
@@ -262,6 +264,15 @@ cli_file_t cli_compare_ftm_partition(const unsigned char *buf, size_t buflen, co
 cli_file_t cli_compare_ftm_file(const unsigned char *buf, size_t buflen, const struct cl_engine *engine)
 {
     struct cli_ftype *ftype = engine->ftypes;
+
+    /* FAT64 must dispatch even when an external daily.ftm replaces the
+     * built-in magic table and has not yet acquired these file types. */
+    if (buflen >= 8 &&
+        (!memcmp(buf, "\xca\xfe\xba\xbf", 4) ||
+         !memcmp(buf, "\xbf\xba\xfe\xca", 4))) {
+        cli_dbgmsg("Recognized FAT64 universal binary\n");
+        return CL_TYPE_MACHO_UNIBIN;
+    }
 
     while (ftype) {
         if (ftype->offset + ftype->length <= buflen) {
